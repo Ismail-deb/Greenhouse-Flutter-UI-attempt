@@ -1,6 +1,6 @@
 # Greenhouse Sensor Thresholds
 
-This document lists all the thresholds used in the system for sensor status and AI recommendations.
+This document lists all the thresholds used in the system for sensor status, alerts, and AI recommendations.
 
 ## Temperature (°C)
 **Based on optimal greenhouse growing conditions for vegetables and general plants**
@@ -9,8 +9,20 @@ This document lists all the thresholds used in the system for sensor status and 
 - **Acceptable**: 18-20°C or 27-30°C  
 - **Critical**: <18°C or >30°C
 
-**Status Logic**: Used in `_get_temperature_status()` in `app.py`
-**AI Recommendations**: Triggers alerts if outside 20-27°C range
+**Sensors Used**: 
+- DHT22 (Primary)
+- BMP280 (Secondary)
+- Values are averaged when both available
+
+**Status Logic**: 
+- Used in `_get_temperature_status()` in `app.py`
+- Controls color coding in UI
+- Influences alert generation
+
+**AI Recommendations**: 
+- Triggers alerts if outside 20-27°C range
+- Suggests ventilation/heating adjustments
+- Considers time of day and season
 
 ---
 

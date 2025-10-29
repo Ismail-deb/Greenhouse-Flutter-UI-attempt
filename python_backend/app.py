@@ -6,10 +6,11 @@ import math
 import os
 import socket
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 # Import the Gemini service
 from gemini_service import get_gemini_analysis, get_gemini_recommendations
+import numpy as np
 import requests
 
 # Load environment variables from .env file
@@ -48,6 +49,31 @@ def _get_co2_status(value):
         return "High"
 
 def _get_light_status(value):
+    """Get status description for light reading"""
+    if 5000 <= value <= 18000:
+        return "Optimal"
+    elif 2000 <= value < 5000 or 18000 < value <= 20000:
+        return "Acceptable"
+    else:
+        return "Critical"
+
+def _get_pressure_status(value):
+    """Get status description for pressure reading"""
+    if 1000 <= value <= 1030:
+        return "Optimal"
+    elif 980 <= value < 1000 or 1030 < value <= 1040:
+        return "Acceptable"
+    else:
+        return "Critical"
+
+def _get_soil_status(value):
+    """Get status description for soil moisture reading"""
+    if 30 <= value <= 80:
+        return "Optimal"
+    elif 20 <= value < 30 or 80 < value <= 90:
+        return "Acceptable"
+    else:
+        return "Critical"
     """Get status description for light reading
     Thresholds based on ambient light intensity (0-4095 raw):
     • 0-300 = Dark Night (no light / remote areas)
@@ -201,15 +227,17 @@ def fetch_apex_readings(apex_url=None, timeout=10):
                         today = datetime.now().date()
                         proper_dt = datetime.combine(today, apex_dt.time())
                         
-                        # Convert to Unix timestamp
-                        it_copy["timestamp"] = proper_dt.timestamp()
+                        # Convert to ISO format string
+                        it_copy["timestamp"] = proper_dt.isoformat()
                     except Exception as e:
                         print(f"Failed to parse timestamp '{apex_ts_str}': {e}")
                         # Fallback: use current time if parsing fails
-                        it_copy["timestamp"] = time.time() - (idx * 10)
+                        fallback_time = datetime.now() - timedelta(seconds=idx * 10)
+                        it_copy["timestamp"] = fallback_time.isoformat()
                 else:
                     # No timestamp in APEX data, use current time
-                    it_copy["timestamp"] = time.time() - (idx * 10)
+                    fallback_time = datetime.now() - timedelta(seconds=idx * 10)
+                    it_copy["timestamp"] = fallback_time.isoformat()
                 
                 it_copy["_ts_num"] = it_copy["timestamp"]
                 it_copy["_pull_time"] = time.time()  # Track when we pulled this data
@@ -873,6 +901,299 @@ def get_alerts():
         "alert_count": len(alerts),
         "should_alert": should_alert  # Frontend can use this to trigger sound
     })
+
+# Store sensor readings history (last 7 days)
+sensor_history = {
+    'temperature': [],
+    'humidity': [],
+    'co2': [],
+    'light': [],
+    'pressure': [],
+    'soil': []
+}
+
+def update_sensor_history(readings=None):
+    """Update sensor history with current readings"""
+    current_time = datetime.now()
+    
+    # Remove readings older than 7 days
+    cutoff_time = current_time - timedelta(days=7)
+    
+    # Clean up old readings first
+    for sensor_type in sensor_history:
+        sensor_history[sensor_type] = [
+            reading for reading in sensor_history[sensor_type]
+            if isinstance(reading.get('timestamp'), datetime) and reading['timestamp'] > cutoff_time
+        ]
+    
+    # If no readings provided, use latest sensor data
+    data = readings if readings is not None else sensor_data
+    if data:
+        # Update history with new readings
+        for sensor_type in sensor_history:
+            if sensor_type in data:
+                # Convert value to float
+                try:
+                    value = float(data[sensor_type])
+                    sensor_history[sensor_type].append({
+                        'timestamp': current_time,
+                        'value': value
+                    })
+                except (ValueError, TypeError):
+                    continue
+    for sensor_type in sensor_history:
+        sensor_history[sensor_type] = [
+            reading for reading in sensor_history[sensor_type]
+            if reading['timestamp'] > cutoff_time
+        ]
+    
+    # Add current readings
+    data = sensor_data
+    if data:
+        for sensor_type in sensor_history:
+            if sensor_type in data:
+                sensor_history[sensor_type].append({
+                    'timestamp': current_time.isoformat(),
+                    'value': data[sensor_type]
+                })
+
+@app.route('/api/sensor-ai-analysis/<sensor_type>')
+def get_sensor_ai_analysis(sensor_type):
+    """Get AI-powered analysis for a specific sensor type"""
+    print(f"Received analysis request for sensor: {sensor_type}")  # Debug log
+    
+    # Normalize sensor type
+    sensor_type = sensor_type.lower()
+    
+    if sensor_type not in sensor_history:
+        print(f"Invalid sensor type: {sensor_type}. Available types: {list(sensor_history.keys())}")  # Debug log
+        return jsonify({
+            'status': 'error',
+            'trend': 'Invalid sensor type',
+            'recommendations': [f'Valid sensor types are: {", ".join(sensor_history.keys())}'],
+            'statistics': {
+                'average': 0.0,
+                'std_dev': 0.0,
+                'min': 0.0,
+                'max': 0.0
+            }
+        })
+
+    readings = sensor_history[sensor_type]
+    if not readings:
+        # Return a default analysis for no data
+        return jsonify({
+            'status': 'unknown',
+            'trend': 'No recent data available for analysis',
+            'recommendations': ['Ensure sensor is properly connected and functioning'],
+            'statistics': {
+                'average': 0.0,
+                'std_dev': 0.0,
+                'min': 0.0,
+                'max': 0.0
+            }
+        })
+
+    # Filter out any invalid values and ensure we have numeric data
+    valid_readings = []
+    for r in readings:
+        try:
+            value = float(r['value'])
+            valid_readings.append(value)
+        except (ValueError, TypeError):
+            continue
+
+    if not valid_readings:
+        return jsonify({
+            'status': 'error',
+            'trend': 'Invalid sensor readings detected',
+            'recommendations': ['Check sensor calibration', 'Verify sensor readings'],
+            'statistics': {
+                'average': 0.0,
+                'std_dev': 0.0,
+                'min': 0.0,
+                'max': 0.0
+            }
+        })
+
+    # Calculate basic statistics
+    try:
+        values = valid_readings
+        avg_value = float(np.mean(values))
+        std_dev = float(np.std(values))
+        min_value = float(np.min(values))
+        max_value = float(np.max(values))
+        trend = 'stable'
+    except Exception as e:
+        print(f"Error calculating statistics: {e}")
+        return jsonify({
+            'status': 'error',
+            'trend': 'Error calculating statistics',
+            'recommendations': ['Check sensor data quality'],
+            'statistics': {
+                'average': 0.0,
+                'std_dev': 0.0,
+                'min': 0.0,
+                'max': 0.0
+            }
+        })
+    
+    # Determine trend
+    if len(values) > 1:
+        recent_avg = np.mean(values[-12:])  # Last hour (assuming 5-min intervals)
+        if recent_avg > avg_value + std_dev:
+            trend = 'increasing'
+        elif recent_avg < avg_value - std_dev:
+            trend = 'decreasing'
+
+    # Get status based on current value
+    current_value = values[-1] if values else 0
+    status = {
+        'temperature': _get_temperature_status,
+        'humidity': _get_humidity_status,
+        'co2': _get_co2_status,
+        'light': _get_light_status,
+        'pressure': _get_pressure_status,
+        'soil': _get_soil_status
+    }[sensor_type](current_value)
+
+    # Get AI recommendations
+    analysis_text = get_gemini_analysis(sensor_type, current_value, trend, status)
+    recommendations = get_gemini_recommendations(sensor_type, current_value, trend, status)
+
+    try:
+        # Ensure recommendations is a list
+        if recommendations is None:
+            recommendations = []
+        elif not isinstance(recommendations, list):
+            recommendations = [str(recommendations)]
+        else:
+            recommendations = [str(r) for r in recommendations]
+
+        response_data = {
+            'status': str(status),
+            'trend': str(analysis_text) if analysis_text is not None else '',
+            'recommendations': recommendations,
+            'statistics': {
+                'average': float(avg_value),
+                'std_dev': float(std_dev),
+                'min': float(min_value),
+                'max': float(max_value)
+            }
+        }
+        
+        # Log the response data before sending
+        print(f"Sending response for {sensor_type}: {response_data}")
+        
+        return jsonify(response_data)
+    except Exception as e:
+        print(f"Error preparing response: {str(e)}")
+        # Return a safe fallback response
+        return jsonify({
+            'status': 'error',
+            'trend': 'Error preparing response',
+            'recommendations': ['System encountered an error'],
+            'statistics': {
+                'average': 0.0,
+                'std_dev': 0.0,
+                'min': 0.0,
+                'max': 0.0
+            }
+        })
+
+@app.route('/api/history/<sensor_type>')
+def get_sensor_history(sensor_type):
+    """Get historical data for a specific sensor"""
+    if sensor_type not in sensor_history:
+        return jsonify({'error': 'Invalid sensor type'}), 400
+
+    days = request.args.get('days', default=7, type=int)
+    cutoff_time = datetime.now() - timedelta(days=days)
+    
+    filtered_history = [
+        {
+            'timestamp': reading['timestamp'].isoformat(),
+            'value': reading['value']
+        }
+        for reading in sensor_history[sensor_type]
+        if reading['timestamp'] > cutoff_time
+    ]
+
+    return jsonify(filtered_history)
+
+# Update sensor history when new data is received
+@app.route('/api/apex-data', methods=['GET'])
+def get_apex_data():
+    """Get all historical data from APEX"""
+    try:
+        readings = fetch_apex_readings()
+        if not readings:
+            return jsonify({'error': 'No APEX data available'}), 404
+
+        # Update sensor history with new readings
+        latest_values = {}
+        for reading in readings:
+            sensor_type = reading.get('sensor_type')
+            value = reading.get('value')
+            if sensor_type and value is not None:
+                try:
+                    value = float(value)
+                    latest_values[sensor_type] = value
+                except (ValueError, TypeError):
+                    continue
+
+        # Update sensor history with latest values
+        current_time = datetime.now()
+        for sensor_type, value in latest_values.items():
+            if sensor_type in sensor_history:
+                sensor_history[sensor_type].append({
+                    'timestamp': current_time.isoformat(),
+                    'value': value
+                })
+
+        # Group readings by sensor type
+        sensor_data = {
+            'temperature': [],
+            'humidity': [],
+            'co2': [],
+            'light': [],
+            'pressure': [],
+            'soil': []
+        }
+
+        for reading in readings:
+            timestamp = reading.get('timestamp')
+            if not timestamp:
+                continue
+
+            for sensor_type in sensor_data:
+                if sensor_type in reading:
+                    sensor_data[sensor_type].append({
+                        'timestamp': timestamp,
+                        'value': reading[sensor_type]
+                    })
+
+        # Sort each sensor's data by timestamp
+        for sensor_type in sensor_data:
+            sensor_data[sensor_type].sort(key=lambda x: x['timestamp'])
+
+        return jsonify(sensor_data)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+def update_current_data():
+    global current_data, sensor_data
+    current_data = {
+        'timestamp': datetime.now().isoformat(),
+        'temperature': random.uniform(15, 35),
+        'humidity': random.uniform(30, 90),
+        'co2': random.uniform(200, 2000),
+        'light': random.uniform(0, 20000),
+        'pressure': random.uniform(980, 1040),
+        'soil': random.uniform(0, 100)
+    }
+    sensor_data = current_data
+    update_sensor_history()  # Update history with new readings
 
 if __name__ == '__main__':
     # Start continuous APEX poller if ORACLE_APEX_URL is set
